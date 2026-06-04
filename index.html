@@ -1,0 +1,1192 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>실시간 모둠 퀴즈 앱 🎀</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Phosphor Icons -->
+  <script src="https://unpkg.com/@phosphor-icons/web"></script>
+  
+  <!-- React & ReactDOM -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  
+  <!-- Babel -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  
+  <!-- PeerJS (실시간 P2P 통신망) -->
+  <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+
+  <style>
+    .perspective-1000 { perspective: 1000px; }
+    .transform-style-3d { transform-style: preserve-3d; }
+    .backface-hidden { backface-visibility: hidden; }
+    .rotate-y-180 { transform: rotateY(180deg); }
+  </style>
+</head>
+<body class="bg-pink-50 text-gray-800 font-sans selection:bg-pink-200">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    // --- 기본 퀴즈 데이터 ---
+    const defaultQuestions = [
+      {
+        id: 'q1', type: 'fill-in', title: '🌸 자극과 반응 빈칸 채우기', points: 10,
+        text: '눈은 {blank1}을/를 받아들이고, 코는 {blank2} 물질을 받아들인다.',
+        wordBank: ['빛', '액체', '기체', '소리'], answers: { blank1: '빛', blank2: '기체' }
+      },
+      {
+        id: 'q2', type: 'select', title: '✨ 눈의 구조 선택하기', points: 15,
+        text: '눈에서 빛이 통과하는 투명한 조직은 {blank1} 이고, 빛을 굴절시키는 것은 {blank2} 이다.',
+        options: [
+          { id: 'blank1', choices: ['각막', '공막'], answer: '각막' },
+          { id: 'blank2', choices: ['섬모체', '수정체'], answer: '수정체' }
+        ]
+      },
+      {
+        id: 'q3', type: 'card-flip', title: '🎀 영단어 짝맞추기 게임', points: 20,
+        text: '사과:Apple, 바나나:Banana, 포도:Grape, 복숭아:Peach, 딸기:Strawberry, 레몬:Lemon',
+        pairs: [
+          { a: '사과', b: 'Apple' }, { a: '바나나', b: 'Banana' },
+          { a: '포도', b: 'Grape' }, { a: '복숭아', b: 'Peach' },
+          { a: '딸기', b: 'Strawberry' }, { a: '레몬', b: 'Lemon' }
+        ]
+      }
+    ];
+
+    const generateGroups = (count) => {
+      const groups = {};
+      for (let i = 1; i <= count; i++) {
+        groups[i] = { connected: false, score: 0, submitted: false, answer: null, submitTime: null, rank: null, earned: null };
+      }
+      return groups;
+    };
+
+    const initialSessionState = {
+      status: 'setup', 
+      currentQuestionIndex: 0,
+      questions: defaultQuestions,
+      groupCount: 8,
+      groups: generateGroups(8)
+    };
+
+    // ==========================================
+    // MAIN APP COMPONENT
+    // ==========================================
+    function App() {
+      const [role, setRole] = useState(() => {
+        const params = new URLSearchParams(window.location.search);
+        return params.get('role') || null; 
+      });
+
+      const [roomId, setRoomId] = useState(() => {
+        const params = new URLSearchParams(window.location.search);
+        return params.get('room') || '';
+      });
+
+      const [groupNum, setGroupNum] = useState(null);
+      const [session, setSession] = useState(initialSessionState);
+      const [peerState, setPeerState] = useState({ connected: false, id: '', error: null, ready: false });
+
+      const peerRef = useRef(null);
+      const connectionsRef = useRef([]); 
+      const sessionStateRef = useRef(initialSessionState);
+
+      // 교사용 세션 업데이트 (학생들에게 실시간 전송)
+      const broadcastState = (newState) => {
+        sessionStateRef.current = newState;
+        setSession({ ...newState });
+        connectionsRef.current.forEach(conn => {
+          if (conn.open) {
+            conn.send({ type: 'STATE_UPDATE', data: newState });
+          }
+        });
+      };
+
+      // 1. 교사용 P2P 방 개설
+      const initTeacherPeer = () => {
+        const randomId = Math.random().toString(36).substring(2, 8).toUpperCase();
+        const teacherRoomId = 'QUIZ-' + randomId;
+        setRoomId(teacherRoomId);
+
+        try {
+          const peer = new Peer(teacherRoomId);
+          peerRef.current = peer;
+
+          peer.on('open', (id) => {
+            setPeerState({ connected: true, id, error: null, ready: true });
+            setSession(initialSessionState);
+            sessionStateRef.current = initialSessionState;
+          });
+
+          peer.on('connection', (conn) => {
+            connectionsRef.current.push(conn);
+
+            conn.on('open', () => {
+              conn.send({ type: 'STATE_UPDATE', data: sessionStateRef.current });
+            });
+
+            conn.on('data', (payload) => {
+              if (payload.type === 'STUDENT_SUBMIT') {
+                const { groupId, answer, submitTime } = payload.data;
+                const currentSession = { ...sessionStateRef.current };
+                if (currentSession.groups[groupId]) {
+                  currentSession.groups[groupId].submitted = true;
+                  currentSession.groups[groupId].answer = answer;
+                  currentSession.groups[groupId].submitTime = submitTime;
+                  broadcastState(currentSession);
+                }
+              } else if (payload.type === 'STUDENT_CONNECT') {
+                const { groupId } = payload.data;
+                const currentSession = { ...sessionStateRef.current };
+                if (currentSession.groups[groupId]) {
+                  currentSession.groups[groupId].connected = true;
+                  broadcastState(currentSession);
+                }
+              } else if (payload.type === 'STUDENT_DISCONNECT') {
+                const { groupId } = payload.data;
+                const currentSession = { ...sessionStateRef.current };
+                if (currentSession.groups[groupId]) {
+                  currentSession.groups[groupId].connected = false;
+                  broadcastState(currentSession);
+                }
+              }
+            });
+
+            conn.on('close', () => {
+              connectionsRef.current = connectionsRef.current.filter(c => c !== conn);
+            });
+          });
+
+          peer.on('error', (err) => {
+            console.error("PeerJS Error:", err);
+            if(err.type === 'browser-incompatible' || err.type === 'network') {
+               setPeerState(prev => ({ ...prev, error: '현재 환경에서는 네트워크 연결이 차단되었습니다. 파일을 다운로드 후 실행해주세요!' }));
+            }
+          });
+        } catch (e) {
+          setPeerState(prev => ({ ...prev, error: '네트워크 초기화 중 오류가 발생했습니다. 다운로드 후 실행해주세요.' }));
+        }
+      };
+
+      // 2. 학생용 교사 방 접속
+      const initStudentPeer = (targetRoomId) => {
+        if (!targetRoomId) return;
+        
+        try {
+          const peer = new Peer();
+          peerRef.current = peer;
+
+          peer.on('open', () => {
+            const conn = peer.connect(targetRoomId);
+            connectionsRef.current = [conn];
+
+            conn.on('open', () => {
+              setPeerState({ connected: true, id: peer.id, error: null, ready: true });
+            });
+
+            conn.on('data', (payload) => {
+              if (payload.type === 'STATE_UPDATE') {
+                setSession(payload.data);
+              }
+            });
+
+            conn.on('close', () => {
+              setPeerState({ connected: false, id: '', error: '선생님 컴퓨터와의 연결이 끊어졌습니다.', ready: false });
+            });
+          });
+
+          peer.on('error', (err) => {
+            console.error("PeerJS Student Error:", err);
+            setPeerState(prev => ({ ...prev, error: '방을 찾을 수 없거나 연결이 거부되었습니다. (파일 다운로드 후 실행 요망)', ready: false }));
+          });
+        } catch (e) {
+          setPeerState(prev => ({ ...prev, error: '네트워크 연결 오류입니다. 다운로드 후 실행해주세요.' }));
+        }
+      };
+
+      useEffect(() => {
+        if (role === 'teacher') {
+          initTeacherPeer();
+        } else if (role === 'student' && roomId) {
+          initStudentPeer(roomId);
+        }
+
+        return () => {
+          if (peerRef.current) peerRef.current.destroy();
+        };
+      }, [role, roomId]);
+
+      // 학생 접속 시그널 전송
+      useEffect(() => {
+        if (role === 'student' && groupNum && peerState.ready && connectionsRef.current[0]?.open) {
+          const conn = connectionsRef.current[0];
+          conn.send({ type: 'STUDENT_CONNECT', data: { groupId: groupNum } });
+
+          const handleUnload = () => {
+            if (conn.open) conn.send({ type: 'STUDENT_DISCONNECT', data: { groupId: groupNum } });
+          };
+          window.addEventListener('beforeunload', handleUnload);
+          return () => {
+            window.removeEventListener('beforeunload', handleUnload);
+            handleUnload();
+          };
+        }
+      }, [role, groupNum, peerState.ready]);
+
+      const handleStudentSubmit = (answerObj) => {
+        if (connectionsRef.current[0]?.open) {
+          connectionsRef.current[0].send({
+            type: 'STUDENT_SUBMIT',
+            data: { groupId: groupNum, answer: answerObj, submitTime: Date.now() }
+          });
+        }
+      };
+
+      // --- 초기 화면 라우팅 ---
+      if (!role) {
+        return (
+          <div className="min-h-screen bg-gradient-to-br from-pink-50 to-purple-50 flex flex-col items-center justify-center p-4">
+            <div className="bg-white p-8 md:p-12 rounded-[2rem] shadow-xl border-4 border-pink-100 flex flex-col items-center max-w-lg w-full">
+              <h1 className="text-3xl font-extrabold text-pink-500 mb-2 flex items-center gap-2">
+                 <i className="ph-fill ph-heart text-pink-400"></i> 두근두근 모둠 퀴즈
+              </h1>
+              <p className="text-gray-400 mb-8 font-medium">역할을 선택하고 입장해주세요!</p>
+              <div className="flex gap-4 w-full">
+                <button onClick={() => setRole('teacher')} className="flex-1 py-10 bg-pink-100 hover:bg-pink-200 rounded-[1.5rem] shadow-sm flex flex-col items-center gap-3 transition-transform hover:scale-105 border-2 border-pink-200">
+                  <span className="text-5xl mb-2">👩‍🏫</span>
+                  <span className="text-xl font-bold text-pink-700">선생님</span>
+                </button>
+                <button onClick={() => setRole('student')} className="flex-1 py-10 bg-purple-100 hover:bg-purple-200 rounded-[1.5rem] shadow-sm flex flex-col items-center gap-3 transition-transform hover:scale-105 border-2 border-purple-200">
+                  <span className="text-5xl mb-2">🙋‍♀️</span>
+                  <span className="text-xl font-bold text-purple-700">학생</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      // 학생인데 방 번호가 없는 경우 (직접 입력 화면)
+      if (role === 'student' && !roomId) {
+        return (
+          <div className="min-h-screen bg-pink-50 flex flex-col items-center justify-center p-4">
+            <div className="bg-white p-8 rounded-[2rem] shadow-lg border-2 border-pink-100 max-w-md w-full text-center">
+              <h2 className="text-2xl font-extrabold text-pink-600 mb-6">방 코드 입력</h2>
+              <p className="text-gray-500 mb-4 font-medium">선생님이 알려주신 방 코드를 입력하세요.</p>
+              <input 
+                type="text" 
+                id="roomInput"
+                placeholder="예: QUIZ-1A2B3C" 
+                className="w-full px-4 py-4 bg-gray-50 border-2 border-gray-200 rounded-xl text-center text-xl font-bold text-gray-700 outline-none focus:border-pink-400 mb-6 uppercase"
+              />
+              <button 
+                onClick={() => setRoomId(document.getElementById('roomInput').value.toUpperCase())}
+                className="w-full py-4 bg-pink-500 text-white rounded-xl font-bold text-lg hover:bg-pink-600 shadow-md">
+                입장하기
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      // 에러 발생 시
+      if (peerState.error) {
+        return (
+          <div className="min-h-screen flex flex-col items-center justify-center p-8 text-center bg-pink-50">
+            <h1 className="text-3xl font-extrabold text-red-500 mb-4">⚠️ 네트워크 오류</h1>
+            <p className="text-lg text-gray-700 mb-2 font-bold">{peerState.error}</p>
+            <p className="text-sm text-gray-500 mb-8 font-medium max-w-md">이 화면(미리보기)에서는 브라우저 보안 정책으로 통신이 차단될 수 있습니다. 상단 메뉴에서 HTML 파일을 다운로드하여 일반 브라우저로 실행해 주세요.</p>
+            <button onClick={() => window.location.reload()} className="px-6 py-3 bg-pink-500 text-white rounded-full font-bold shadow-md hover:bg-pink-600">다시 시도하기</button>
+          </div>
+        );
+      }
+
+      // 로딩 중
+      if (!peerState.ready && role === 'teacher') {
+        return <div className="min-h-screen flex items-center justify-center text-pink-500 font-extrabold text-xl animate-pulse">✨ 마법의 퀴즈 방 개설 중... ✨</div>;
+      }
+      if (!peerState.ready && role === 'student') {
+        return <div className="min-h-screen flex items-center justify-center text-purple-500 font-extrabold text-xl animate-pulse">✨ 선생님 방에 똑똑 노크하는 중... ✨</div>;
+      }
+
+      return (
+        <div className="min-h-screen bg-pink-50 font-sans text-gray-800">
+          {role === 'teacher' ? (
+            <TeacherApp session={session} broadcastState={broadcastState} roomId={roomId} />
+          ) : (
+            <StudentApp session={session} groupNum={groupNum} setGroupNum={setGroupNum} onSubmit={handleStudentSubmit} roomId={roomId} />
+          )}
+        </div>
+      );
+    }
+
+    // ==========================================
+    // TEACHER APP COMPONENTS
+    // ==========================================
+    function TeacherApp({ session, broadcastState, roomId }) {
+      const [showQRModal, setShowQRModal] = useState(false);
+
+      const handleReset = () => {
+        if (!session) return;
+        if (window.confirm('학생들의 참여 상태와 점수를 모두 초기화하시겠습니까?\n(문제 목록과 모둠 수는 유지됩니다.)')) {
+          broadcastState({
+            ...session,
+            status: 'setup',
+            currentQuestionIndex: 0,
+            groups: generateGroups(session.groupCount || 8)
+          });
+        }
+      };
+
+      const handleNextStage = (status) => {
+        broadcastState({ ...session, status });
+      };
+      
+      const handleScoreAnswers = () => {
+        if (!session) return;
+        const currentQ = session.questions[session.currentQuestionIndex];
+        const basePoints = currentQ.points || 10;
+        
+        let correctGroups = [];
+        const nextGroups = { ...session.groups };
+
+        Object.keys(session.groups).forEach(gId => {
+          const group = session.groups[gId];
+          if (group.submitted && group.answer) {
+            let isCorrect = true;
+            if (currentQ.type === 'fill-in') {
+              Object.keys(currentQ.answers).forEach(blankId => {
+                if (group.answer[blankId] !== currentQ.answers[blankId]) isCorrect = false;
+              });
+            } else if (currentQ.type === 'select') {
+               currentQ.options.forEach(opt => {
+                 if(group.answer[opt.id] !== opt.answer) isCorrect = false;
+               });
+            } else if (currentQ.type === 'card-flip') {
+               isCorrect = group.answer.completed; 
+            }
+            if (isCorrect) {
+              correctGroups.push({ id: gId, submitTime: group.submitTime || Date.now(), score: group.score });
+            }
+          }
+        });
+
+        correctGroups.sort((a, b) => a.submitTime - b.submitTime);
+
+        correctGroups.forEach((group, index) => {
+          let earnedPoints = basePoints;
+          let bonusRatio = 0;
+          if (index === 0) bonusRatio = 0.10;
+          else if (index === 1) bonusRatio = 0.07;
+          else if (index === 2) bonusRatio = 0.05;
+
+          if (bonusRatio > 0) {
+            const bonusPoints = basePoints * bonusRatio;
+            earnedPoints += Math.round(bonusPoints * 10) / 10;
+          }
+
+          nextGroups[group.id].score = group.score + earnedPoints;
+          nextGroups[group.id].rank = index + 1;
+          nextGroups[group.id].earned = earnedPoints;
+        });
+
+        broadcastState({ ...session, status: 'grading', groups: nextGroups });
+      };
+
+      const handleNextQuestion = () => {
+        if (!session) return;
+        const nextIdx = session.currentQuestionIndex + 1;
+        const nextGroups = { ...session.groups };
+        Object.keys(nextGroups).forEach(gId => {
+          nextGroups[gId].submitted = false;
+          nextGroups[gId].answer = null;
+          nextGroups[gId].submitTime = null;
+          nextGroups[gId].rank = null;
+          nextGroups[gId].earned = null;
+        });
+        broadcastState({ ...session, status: 'playing', currentQuestionIndex: nextIdx, groups: nextGroups });
+      };
+
+      // URL 생성
+      const isLocalFile = window.location.protocol === 'file:';
+      const baseUrl = window.location.href.split('?')[0];
+      const studentUrl = isLocalFile ? `(웹 호스팅 환경에 업로드 후 사용할 수 있습니다)` : `${baseUrl}?room=${roomId}&role=student`;
+
+      const copyToClipboard = () => {
+        if(isLocalFile) return alert("로컬 파일 환경에서는 링크 복사를 지원하지 않습니다. 깃허브나 네틀리파이 등에 HTML 파일을 업로드 후 사용해주세요.");
+        try { navigator.clipboard.writeText(studentUrl); } catch(e) {
+          const t = document.createElement("textarea"); t.value = studentUrl; document.body.appendChild(t); t.select(); document.execCommand("copy"); document.body.removeChild(t);
+        }
+        alert('학생 접속용 웹 링크가 복사되었습니다!');
+      };
+
+      return (
+        <div className="max-w-[1400px] mx-auto p-4 md:p-8 w-full">
+          <div className="flex justify-between items-center mb-6">
+            <h1 className="text-2xl font-extrabold text-pink-600 flex items-center gap-2">
+              <i className="ph-fill ph-sparkle text-pink-500"></i> 교사용 대시보드
+            </h1>
+            <div className="flex gap-3">
+              <div className="px-4 py-2.5 bg-purple-100 text-purple-700 rounded-full text-sm font-bold flex items-center gap-2 border border-purple-200 shadow-sm">
+                 방 코드: <span className="text-lg font-black">{roomId}</span>
+              </div>
+              <button onClick={() => setShowQRModal(true)} className="px-5 py-2.5 bg-pink-500 text-white rounded-full text-sm font-extrabold shadow-md hover:bg-pink-600 flex items-center gap-2 transition-transform hover:scale-105">
+                <i className="ph-fill ph-qr-code text-lg"></i> 학생 초대
+              </button>
+              <button onClick={handleReset} className="px-4 py-2.5 bg-white text-gray-500 rounded-full text-sm font-bold border-2 border-gray-200 hover:bg-gray-50 shadow-sm transition-colors">
+                초기화 🔄
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-[2rem] shadow-sm p-4 mb-8 flex flex-wrap gap-4 items-center border border-pink-100">
+            <button onClick={() => handleNextStage('setup')} disabled={session.status === 'setup'} className={`px-5 py-2.5 rounded-full font-bold text-sm transition-colors ${session.status === 'setup' ? 'bg-pink-100 text-pink-400' : 'bg-gray-50 text-gray-600 hover:bg-gray-100'}`}>
+              ← 문제 설정
+            </button>
+            <button onClick={() => handleNextStage('lobby')} className={`px-6 py-2.5 rounded-full font-bold text-sm transition-colors flex items-center gap-2 ${session.status === 'lobby' ? 'bg-pink-500 text-white shadow-md' : 'bg-pink-400 text-white hover:bg-pink-500'}`}>
+              <i className="ph-fill ph-play" style={{fontSize:16}}></i> 학생 입장 대기실
+            </button>
+            
+            {session.status !== 'setup' && session.status !== 'lobby' && (
+               <div className="flex gap-3 items-center ml-auto">
+                 <span className="text-sm font-extrabold text-purple-600 mr-2 bg-purple-100 px-4 py-1.5 rounded-full">
+                   {session.currentQuestionIndex + 1} / {session.questions.length}단계
+                 </span>
+                 {session.status === 'playing' && (
+                   <button onClick={handleScoreAnswers} className="px-6 py-2.5 bg-emerald-400 hover:bg-emerald-500 text-white rounded-full font-bold text-sm transition-colors shadow-md">
+                     모두 채점하기 📝
+                   </button>
+                 )}
+                 {session.status === 'grading' && (
+                   <button onClick={() => handleNextStage('chart')} className="px-6 py-2.5 bg-blue-400 hover:bg-blue-500 text-white rounded-full font-bold text-sm transition-colors shadow-md">
+                     점수 그래프 보기 📊
+                   </button>
+                 )}
+                 {session.status === 'chart' && session.currentQuestionIndex < session.questions.length - 1 && (
+                   <button onClick={handleNextQuestion} className="px-6 py-2.5 bg-pink-500 hover:bg-pink-600 text-white rounded-full font-bold text-sm transition-colors shadow-md flex items-center gap-1">
+                     다음 문제로 <i className="ph-bold ph-arrow-right text-base"></i>
+                   </button>
+                 )}
+                 {session.status === 'chart' && session.currentQuestionIndex === session.questions.length - 1 && (
+                   <button onClick={() => handleNextStage('leaderboard')} className="px-6 py-2.5 bg-yellow-400 hover:bg-yellow-500 text-white rounded-full font-bold text-sm transition-colors shadow-md">
+                     🏆 최종 순위 발표 🏆
+                   </button>
+                 )}
+               </div>
+            )}
+          </div>
+
+          {session.status === 'setup' && <TeacherSetup session={session} broadcastState={broadcastState} />}
+          {session.status === 'lobby' && <TeacherLobby session={session} onStart={() => handleNextStage('playing')} />}
+          {(session.status === 'playing' || session.status === 'grading') && <TeacherPlaying session={session} />}
+          {session.status === 'chart' && <TeacherChart session={session} />}
+          {session.status === 'leaderboard' && <TeacherLeaderboard session={session} />}
+
+          {showQRModal && (
+            <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[60] p-4 backdrop-blur-sm">
+              <div className="bg-white rounded-[2rem] p-8 w-full max-w-md flex flex-col items-center relative shadow-2xl border-4 border-pink-200">
+                <button onClick={() => setShowQRModal(false)} className="absolute top-4 right-4 p-2 bg-gray-100 text-gray-500 rounded-full hover:bg-pink-100 hover:text-pink-500 transition-colors">
+                  <i className="ph-bold ph-x text-2xl"></i>
+                </button>
+                <h3 className="text-2xl font-extrabold text-pink-600 mb-2 flex items-center gap-2">
+                  <i className="ph-fill ph-qr-code text-pink-500 text-2xl"></i> 학생 접속 안내
+                </h3>
+                <p className="text-gray-500 text-sm font-medium mb-6 text-center">학생 기기에서 본 사이트 주소로 접속한 후,<br/>아래 방 코드를 입력하게 하세요.</p>
+                
+                <div className="p-6 bg-purple-50 border-4 border-purple-200 rounded-[2rem] mb-6 shadow-inner text-center w-full">
+                  <span className="text-sm font-bold text-purple-500 block mb-1">참여 방 코드</span>
+                  <span className="text-5xl font-black text-purple-700 tracking-wider">{roomId}</span>
+                </div>
+                
+                {!isLocalFile && (
+                  <>
+                    <p className="text-sm font-bold text-gray-500 mb-2">또는 아래 QR 코드를 카메라로 스캔하세요!</p>
+                    <div className="p-4 bg-white border-2 border-gray-100 rounded-2xl mb-4 shadow-sm">
+                      <img src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(studentUrl)}&color=ec4899`} alt="Student Login QR" className="w-48 h-48 mx-auto" />
+                    </div>
+                    <div className="flex w-full gap-2 items-stretch mt-2">
+                      <input type="text" readOnly value={studentUrl} className="flex-1 px-4 py-3 bg-pink-50 border-2 border-pink-100 rounded-2xl text-xs font-medium text-gray-600 outline-none" />
+                      <button onClick={copyToClipboard} className="px-5 py-3 bg-pink-400 text-white rounded-2xl hover:bg-pink-500 font-bold flex items-center gap-1 shadow-sm shrink-0">
+                        <i className="ph-fill ph-copy text-lg"></i> 링크복사
+                      </button>
+                    </div>
+                  </>
+                )}
+                {isLocalFile && (
+                  <p className="text-xs text-red-500 font-bold text-center mt-2 bg-red-50 p-3 rounded-xl border border-red-200">주의: 현재 HTML 파일을 컴퓨터(로컬)에서 직접 실행 중입니다. 학생들의 접속을 위해 이 파일을 웹 호스팅(넷리파이, 깃허브 페이지 등)에 올려주세요!</p>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function TeacherSetup({ session, broadcastState }) {
+      const [isEditing, setIsEditing] = useState(false);
+      const [editData, setEditData] = useState(null);
+      const [previewData, setPreviewData] = useState(null);
+
+      const downloadCSVTemplate = () => {
+        const BOM = '\uFEFF';
+        let csv = `유형(fill-in/select/card-flip),제목,배점,문제지문(짝맞추기 쌍),선택지/단어장,정답\n`;
+        csv += `fill-in,과학 문제,10,눈은 {blank1}을 받아들인다.,빛/소리/물,blank1:빛\n`;
+        csv += `select,눈의 구조,15,빛이 통과하는 곳은 {blank1}이다.,blank1:각막/공막,blank1:각막\n`;
+        csv += `card-flip,영단어 게임,20,"사과:Apple,포도:Grape,딸기:Strawberry",,\n`;
+        
+        const blob = new Blob([BOM + csv], { type: 'text/csv;charset=utf-8;' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = '퀴즈_양식.csv';
+        link.click();
+      };
+
+      const handleFileUpload = (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (event) => {
+          const text = event.target.result;
+          const lines = text.split('\n').filter(l => l.trim() !== '');
+          const newQuestions = [];
+          for (let i = 1; i < lines.length; i++) {
+            const match = lines[i].match(/(".*?"|[^",\s]+)(?=\s*,|\s*$)/g);
+            if (!match) continue;
+            const row = match.map(item => item.replace(/^"|"$/g, '').trim());
+            if (row.length < 4) continue;
+
+            const [type, title, pointsStr, textData, optionsData, answerData] = row;
+            const points = parseFloat(pointsStr) || 10;
+            let q = { id: `q_${Date.now()}_${i}`, type, title, points, text: textData };
+            
+            try {
+              if (type === 'fill-in') {
+                q.wordBank = optionsData ? optionsData.split('/') : [];
+                q.answers = {};
+                if (answerData) { answerData.split(',').forEach(ans => { const [k, v] = ans.split(':'); if (k && v) q.answers[k.trim()] = v.trim(); }); }
+              } else if (type === 'select') {
+                q.options = [];
+                if (optionsData) { optionsData.split(',').forEach(optGroup => { const [blankId, choicesStr] = optGroup.split(':'); if (blankId && choicesStr) { q.options.push({ id: blankId.trim(), choices: choicesStr.split('/') }); } }); }
+                if (answerData) { answerData.split(',').forEach(ans => { const [k, v] = ans.split(':'); const opt = q.options.find(o => o.id === k.trim()); if (opt) opt.answer = v.trim(); }); }
+              } else if (type === 'card-flip') {
+                q.pairs = [];
+                if (textData) { textData.split(',').forEach(pairStr => { const [a, b] = pairStr.split(':'); if (a && b) q.pairs.push({ a: a.trim(), b: b.trim() }); }); }
+              }
+              newQuestions.push(q);
+            } catch (e) { console.error(e); }
+          }
+          if (newQuestions.length > 0) {
+            broadcastState({ ...session, questions: newQuestions });
+            alert(`${newQuestions.length}개의 문제가 업로드되었습니다!`);
+          }
+        };
+        reader.readAsText(file);
+      };
+
+      const handleSaveEdit = (e) => {
+        e.preventDefault();
+        let updatedQuestions = [...session.questions];
+        if (editData.id.startsWith('new_')) { updatedQuestions.push({ ...editData, id: `q_${Date.now()}` }); } 
+        else { const idx = updatedQuestions.findIndex(q => q.id === editData.id); if(idx > -1) updatedQuestions[idx] = editData; }
+        broadcastState({ ...session, questions: updatedQuestions });
+        setIsEditing(false);
+      };
+
+      const deleteQuestion = (id) => {
+        if(confirm('이 문제를 삭제할까요?')) {
+          const updated = session.questions.filter(q => q.id !== id);
+          broadcastState({ ...session, questions: updated });
+        }
+      };
+
+      const handleGroupCountChange = (e) => {
+        const newCount = parseInt(e.target.value, 10);
+        broadcastState({ ...session, groupCount: newCount, groups: generateGroups(newCount) });
+      };
+
+      return (
+        <div className="bg-white rounded-[2rem] p-8 shadow-sm border border-pink-100 relative">
+          <div className="mb-8 bg-gradient-to-r from-pink-50 to-purple-50 p-6 rounded-2xl border border-pink-100 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+            <div>
+              <h3 className="font-extrabold text-pink-700 text-lg flex items-center gap-2">
+                <i className="ph-fill ph-users text-xl"></i> 👥 참여 모둠 수 설정
+              </h3>
+              <p className="text-sm text-gray-500 mt-1 font-medium">수업에 참여할 총 모둠 수를 선택하세요. (변경 시 학생 접속이 리셋됩니다)</p>
+            </div>
+            <select value={session.groupCount || 8} onChange={handleGroupCountChange} className="p-3 w-40 border-2 border-pink-200 rounded-xl font-bold text-pink-600 bg-white focus:outline-none focus:border-pink-400 shadow-sm">
+              {Array.from({length: 27}, (_, i) => i + 1).map(num => ( <option key={num} value={num}>{num} 모둠</option> ))}
+            </select>
+          </div>
+
+          <div className="flex justify-between items-center mb-6">
+            <h2 className="text-xl font-extrabold text-gray-800">📝 퀴즈 문제 목록</h2>
+            <div className="flex gap-2">
+              <button onClick={downloadCSVTemplate} className="px-4 py-2.5 bg-purple-50 text-purple-600 rounded-full text-sm font-bold flex items-center gap-1 hover:bg-purple-100 transition-colors">
+                <i className="ph-bold ph-download-simple text-sm"></i> CSV 양식 다운로드
+              </button>
+              <label className="px-4 py-2.5 bg-pink-50 text-pink-600 rounded-full text-sm font-bold flex items-center gap-1 hover:bg-pink-100 transition-colors cursor-pointer">
+                <i className="ph-bold ph-upload-simple text-sm"></i> CSV 일괄 업로드
+                <input type="file" accept=".csv" onChange={handleFileUpload} className="hidden" />
+              </label>
+            </div>
+          </div>
+
+          <div className="space-y-4 mb-6">
+            {session.questions.map((q, idx) => (
+              <div key={q.id} className="p-5 border-2 rounded-2xl border-pink-50 bg-white shadow-sm flex justify-between items-center hover:border-pink-200 transition-colors">
+                <div>
+                  <div className="flex items-center gap-2 mb-1">
+                    <span className="font-extrabold text-pink-500 text-lg">Q{idx + 1}.</span>
+                    <span className="font-bold text-gray-700 text-lg">{q.title}</span>
+                    <span className="text-xs bg-pink-100 text-pink-600 px-2 py-0.5 rounded-full font-bold ml-2">
+                      {q.type === 'fill-in' ? '빈칸채우기' : q.type === 'select' ? '객관식' : '카드뒤집기'}
+                    </span>
+                    <span className="text-xs bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full font-bold">{q.points || 10}점</span>
+                  </div>
+                  <p className="text-gray-500 text-sm truncate max-w-xl">{q.text}</p>
+                </div>
+                <div className="flex gap-2 bg-gray-50 p-1.5 rounded-xl border border-gray-100">
+                   <button onClick={() => setPreviewData(q)} className="p-2 text-gray-400 hover:bg-white hover:text-emerald-500 rounded-lg transition-colors" title="미리보기"><i className="ph-fill ph-eye text-lg"></i></button>
+                   <button onClick={() => { setEditData(q); setIsEditing(true); }} className="p-2 text-gray-400 hover:bg-white hover:text-blue-500 rounded-lg transition-colors" title="수정"><i className="ph-fill ph-pencil-simple text-lg"></i></button>
+                   <button onClick={() => deleteQuestion(q.id)} className="p-2 text-gray-400 hover:bg-white hover:text-red-500 rounded-lg transition-colors" title="삭제"><i className="ph-fill ph-trash text-lg"></i></button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <button onClick={() => { setEditData({ id: 'new_1', type: 'fill-in', title: '', text: '', wordBank: [], answers: {}, points: 10 }); setIsEditing(true); }} className="w-full py-4 bg-pink-50 hover:bg-pink-100 border-2 border-dashed border-pink-200 rounded-2xl font-bold text-pink-500 flex items-center justify-center gap-2 transition-colors">
+            <i className="ph-bold ph-plus text-lg"></i> 새 문제 직접 만들기
+          </button>
+
+          {previewData && (
+            <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[70] p-4 backdrop-blur-sm">
+              <div className="bg-pink-50 rounded-[2rem] p-4 md:p-6 w-full max-w-3xl max-h-[90vh] overflow-y-auto relative shadow-2xl border-4 border-pink-200 flex flex-col">
+                <div className="flex justify-between items-center mb-4 bg-white p-4 rounded-2xl shadow-sm border border-pink-100">
+                  <h3 className="text-lg font-extrabold text-pink-600 flex items-center gap-2"><i className="ph-fill ph-eye text-pink-400 text-xl"></i> 학생 화면 미리보기 모드</h3>
+                  <button onClick={() => setPreviewData(null)} className="p-2 bg-gray-100 text-gray-500 rounded-full hover:bg-pink-100 hover:text-pink-600 transition-colors"><i className="ph-bold ph-x text-xl"></i></button>
+                </div>
+                <div className="flex-1 w-full flex flex-col pointer-events-auto pb-4">
+                   <StudentQuestion question={previewData} onSubmit={(ans) => { alert(`🎉 [테스트 제출 성공!]\n\n학생이 제출하게 될 데이터 형식:\n${JSON.stringify(ans, null, 2)}\n\n(실제 점수나 서버 데이터에는 반영되지 않습니다)`); setPreviewData(null); }} />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isEditing && (
+            <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-[60] p-4">
+              <div className="bg-white rounded-[2rem] p-8 w-full max-w-lg shadow-2xl">
+                <h3 className="text-xl font-bold mb-4">{editData.id.startsWith('new_') ? '새 문제 만들기' : '문제 수정'}</h3>
+                <form onSubmit={handleSaveEdit} className="space-y-4">
+                  <div className="flex gap-4">
+                    <div className="flex-1">
+                      <label className="block text-sm font-bold text-gray-700 mb-1">문제 유형</label>
+                      <select value={editData.type} onChange={e => setEditData({...editData, type: e.target.value})} className="w-full p-3 border-2 border-gray-100 rounded-xl focus:border-pink-300 outline-none font-medium text-gray-700">
+                        <option value="fill-in">빈칸 채우기</option>
+                        <option value="select">맞는 단어 선택하기 (객관식)</option>
+                        <option value="card-flip">카드 뒤집기 짝맞추기</option>
+                      </select>
+                    </div>
+                    <div className="w-24">
+                      <label className="block text-sm font-bold text-gray-700 mb-1">배점</label>
+                      <input required type="number" min="1" value={editData.points || 10} onChange={e => setEditData({...editData, points: parseFloat(e.target.value)})} className="w-full p-3 border-2 border-gray-100 rounded-xl focus:border-pink-300 outline-none text-center font-bold text-pink-600"/>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-bold text-gray-700 mb-1">제목</label>
+                    <input required type="text" value={editData.title} onChange={e => setEditData({...editData, title: e.target.value})} className="w-full p-3 border-2 border-gray-100 rounded-xl focus:border-pink-300 outline-none" placeholder="예: 생물의 호흡 빈칸 퀴즈"/>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-bold text-gray-700 mb-1">문제 지문 또는 짝맞추기 데이터</label>
+                    <textarea required value={editData.text} onChange={e => setEditData({...editData, text: e.target.value})} className="w-full p-3 border-2 border-gray-100 rounded-xl h-24 focus:border-pink-300 outline-none" placeholder={editData.type === 'card-flip' ? '사과:Apple, 포도:Grape, ... (쉼표와 콜론으로 구분)' : '지문을 입력하세요. 빈칸은 {blank1}, {blank2} 로 표시합니다.'} />
+                  </div>
+                  <div className="flex justify-end gap-2 pt-4">
+                    <button type="button" onClick={() => setIsEditing(false)} className="px-5 py-2.5 rounded-full font-bold text-gray-500 bg-gray-100 hover:bg-gray-200">취소</button>
+                    <button type="submit" className="px-5 py-2.5 rounded-full font-bold text-white bg-pink-500 hover:bg-pink-600">저장하기</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function TeacherLobby({ session, onStart }) {
+      const groups = Object.entries(session.groups).sort((a, b) => parseInt(a[0]) - parseInt(b[0]));
+      return (
+        <div className="bg-white rounded-[2rem] p-8 shadow-sm border border-pink-100 min-h-[500px] flex flex-col">
+          <div className="flex justify-between items-center mb-8">
+            <h2 className="text-2xl font-extrabold text-gray-800 flex items-center gap-2">
+              <i className="ph-fill ph-sparkle text-yellow-400"></i> 모둠 접속 현황 ({groups.filter(g => g[1].connected).length}/{session.groupCount || 8})
+            </h2>
+            <button onClick={onStart} className="px-8 py-3.5 bg-gradient-to-r from-pink-400 to-purple-400 hover:from-pink-500 hover:to-purple-500 text-white rounded-full font-bold text-lg shadow-lg transition-transform hover:scale-105">
+              🚀 첫 번째 문제 시작하기
+            </button>
+          </div>
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-9 gap-3 flex-1 content-start">
+            {groups.map(([id, data]) => (
+              <div key={id} className={`p-3 rounded-2xl border-2 flex flex-col justify-between transition-all min-h-[100px] ${data.connected ? 'border-pink-300 bg-pink-50 shadow-sm' : 'border-gray-100 bg-gray-50 opacity-60'}`}>
+                <h3 className="text-lg font-extrabold text-gray-800 text-center">{id}모둠</h3>
+                <div className="text-center mt-2">
+                  <div className="flex justify-center items-center text-xs mb-1">
+                    {data.connected ? <span className="text-pink-600 font-bold bg-pink-100 px-2 py-0.5 rounded-md flex items-center gap-1">입장 <i className="ph-fill ph-check-circle"></i></span> : <span className="text-gray-400 font-medium text-xs">대기중</span>}
+                  </div>
+                  <div className="text-xs font-bold text-purple-500">{Math.round(data.score * 10)/10}점</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    function TeacherPlaying({ session }) {
+      const currentQ = session.questions[session.currentQuestionIndex];
+      const groups = Object.entries(session.groups).sort((a, b) => parseInt(a[0]) - parseInt(b[0]));
+      return (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="col-span-1 lg:col-span-2 bg-white p-8 rounded-[2rem] shadow-sm border border-pink-100">
+            <div className="flex items-center gap-3 mb-6">
+              <span className="bg-pink-100 text-pink-600 px-3 py-1 rounded-full text-sm font-bold">{currentQ.type === 'fill-in' ? '빈칸 채우기' : currentQ.type === 'select' ? '객관식' : '카드 뒤집기'}</span>
+              <span className="bg-purple-100 text-purple-600 px-3 py-1 rounded-full text-sm font-bold">배점 {currentQ.points || 10}점 + 선착순 보너스(1등 10%, 2등 7%, 3등 5%)</span>
+            </div>
+            <h2 className="text-2xl font-extrabold text-gray-800 mb-6">{currentQ.title}</h2>
+            <div className="p-8 bg-pink-50/50 rounded-2xl border border-pink-100">
+              {currentQ.type === 'card-flip' ? (
+                 <div className="text-center text-gray-600 font-medium">학생들이 짝맞추기 게임을 진행 중입니다.<br/>카드 쌍: {currentQ.pairs?.map(p=>`[${p.a}-${p.b}]`).join(' ')}</div>
+              ) : (
+                <p className="text-xl text-gray-800 leading-relaxed font-medium">
+                   {currentQ.text.split(/(\{blank\d+\})/g).map((part, i) => {
+                     if (part.startsWith('{blank')) {
+                       const blankId = part.replace(/[{}]/g, '');
+                       return <span key={i} className="inline-block px-4 py-1.5 mx-1 bg-white border-b-4 border-pink-300 text-pink-600 font-extrabold rounded-t-lg shadow-sm">{session.status === 'grading' ? (currentQ.type === 'fill-in' ? currentQ.answers[blankId] : currentQ.options?.find(o=>o.id===blankId)?.answer) : '_______'}</span>
+                     }
+                     return <span key={i}>{part}</span>
+                   })}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="col-span-1 bg-white p-6 rounded-[2rem] shadow-sm border border-pink-100 flex flex-col max-h-[600px]">
+            <h3 className="text-xl font-extrabold text-gray-800 mb-4 shrink-0">📝 풀이 현황</h3>
+            <div className="space-y-2 overflow-y-auto pr-2 flex-1">
+              {groups.map(([id, data]) => {
+                const isTop3 = session.status === 'grading' && data.rank && data.rank <= 3;
+                return (
+                  <div key={id} className={`flex items-center justify-between p-3 rounded-xl border-2 transition-colors ${isTop3 ? 'bg-yellow-50 border-yellow-300' : data.submitted ? 'bg-emerald-50 border-emerald-200' : 'bg-gray-50 border-gray-100'}`}>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-gray-700 text-base">{id}모둠</span>
+                      {isTop3 && <span className="text-xs bg-yellow-400 text-yellow-900 px-1.5 py-0.5 rounded font-bold">{data.rank}등</span>}
+                    </div>
+                    {session.status === 'grading' && data.earned ? ( <span className="text-emerald-600 font-extrabold text-sm flex items-center gap-1">+{data.earned}점</span> ) : data.submitted ? ( <span className="flex items-center gap-1 text-emerald-600 text-xs font-bold"><i className="ph-fill ph-check-circle"></i> 제출완료</span> ) : ( <span className="flex items-center gap-1 text-gray-400 text-xs font-medium"><i className="ph-fill ph-clock"></i> 푸는 중</span> )}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function TeacherChart({ session }) {
+      const maxScore = Math.max(...Object.values(session.groups).map(g => g.score), 10);
+      const groups = Object.entries(session.groups).sort((a, b) => parseInt(a[0]) - parseInt(b[0]));
+      return (
+        <div className="bg-white rounded-[2rem] p-8 shadow-sm border border-pink-100 w-full h-[500px] flex flex-col">
+          <h2 className="text-2xl font-extrabold text-purple-700 mb-8 text-center flex justify-center items-center gap-2">📊 현재 모둠별 누적 점수 📊</h2>
+          <div className="flex-1 flex items-end justify-start sm:justify-around gap-2 px-4 pb-8 border-b-2 border-purple-100 overflow-x-auto">
+            {groups.map(([id, data]) => {
+              const heightPercent = data.score > 0 ? (data.score / maxScore) * 100 : 2;
+              return (
+                <div key={id} className="flex flex-col items-center w-10 sm:w-12 flex-shrink-0">
+                  <span className="font-bold text-purple-600 mb-2 text-sm">{Math.round(data.score * 10)/10}</span>
+                  <div className="w-full bg-gradient-to-t from-purple-400 to-pink-300 rounded-t-xl transition-all duration-1000 ease-out shadow-sm" style={{ height: `${heightPercent}%`, minHeight: '10px' }}></div>
+                  <span className="mt-2 font-bold text-gray-700 text-xs text-center">{id}<br/>모둠</span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    function TeacherLeaderboard({ session }) {
+      const sortedGroups = Object.entries(session.groups).map(([id, data]) => ({ id, score: data.score })).sort((a, b) => b.score - a.score);
+      const top3 = sortedGroups.slice(0, 3);
+      const rest = sortedGroups.slice(3);
+      const podiumOrder = [top3[1], top3[0], top3[2]];
+      return (
+        <div className="bg-white rounded-[2rem] p-8 shadow-sm border border-pink-100 max-w-2xl mx-auto relative overflow-hidden">
+          <h2 className="text-3xl font-extrabold text-pink-500 mb-12 text-center flex justify-center items-center gap-2">🏆 최종 순위 발표 🏆</h2>
+          <div className="flex items-end justify-center gap-3 mb-10 h-48">
+            {podiumOrder.map((g, idx) => {
+              if (!g) return null;
+              const isFirst = idx === 1; const isSecond = idx === 0; const isThird = idx === 2;
+              return (
+                <div key={g.id} className="flex flex-col items-center w-24">
+                  <span className="font-bold text-gray-700 mb-1">{g.id}모둠</span>
+                  <span className="text-sm font-bold text-gray-500 mb-2">{Math.round(g.score * 10)/10}점</span>
+                  <div className={`w-full rounded-t-2xl flex justify-center pt-5 text-3xl font-extrabold shadow-lg ${isFirst ? 'bg-gradient-to-b from-yellow-300 to-yellow-100 h-40 text-yellow-700' : ''} ${isSecond ? 'bg-gradient-to-b from-gray-300 to-gray-100 h-32 text-gray-600' : ''} ${isThird ? 'bg-gradient-to-b from-orange-300 to-orange-100 h-24 text-orange-700' : ''}`}>
+                    {isFirst ? '1' : isSecond ? '2' : '3'}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 max-h-[300px] overflow-y-auto pr-2">
+            {rest.map((g, idx) => (
+              <div key={g.id} className="flex justify-between items-center py-3 px-4 bg-pink-50 rounded-xl border border-pink-100">
+                <span className="text-gray-600 font-bold">{idx + 4}위 - {g.id}모둠</span>
+                <span className="font-bold text-pink-600">{Math.round(g.score * 10)/10}점</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    // ==========================================
+    // STUDENT APP COMPONENTS
+    // ==========================================
+    function StudentApp({ session, groupNum, setGroupNum, onSubmit, roomId }) {
+      if (!session) return <div className="p-4 text-center text-pink-500 font-bold min-h-screen flex items-center justify-center bg-pink-50">마법의 문 여는 중... ✨</div>;
+
+      if (!groupNum) {
+        const groupCount = session.groupCount || 8;
+        return (
+          <div className="min-h-screen bg-pink-50 p-4 flex flex-col items-center justify-center">
+            <h1 className="text-2xl font-extrabold text-pink-600 mb-2 flex items-center gap-2"><i className="ph-fill ph-sparkle text-3xl"></i> 우리 모둠을 선택하세요 <i className="ph-fill ph-sparkle text-3xl"></i></h1>
+            <p className="text-purple-500 font-bold mb-8 bg-purple-100 px-4 py-1 rounded-full text-sm">접속 중인 방: {roomId}</p>
+            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-3 w-full max-w-4xl px-2">
+              {Array.from({length: groupCount}, (_, i) => i + 1).map(num => (
+                 <button key={num} onClick={() => setGroupNum(num)} className="bg-white py-5 rounded-2xl shadow-sm border-2 border-pink-100 text-lg font-extrabold text-gray-700 hover:border-pink-400 hover:bg-pink-50 hover:text-pink-600 active:scale-95 transition-all">
+                   {num}모둠
+                 </button>
+              ))}
+            </div>
+          </div>
+        );
+      }
+
+      const Header = () => (
+        <div className="bg-white px-5 py-4 shadow-sm flex justify-between items-center sticky top-0 z-10 border-b border-pink-100">
+          <span className="font-extrabold text-white bg-pink-400 px-4 py-1.5 rounded-full shadow-sm">{groupNum}모둠</span>
+          {session && session.groups[groupNum] && (
+            <span className="font-bold text-purple-600 text-sm bg-purple-50 px-3 py-1 rounded-full">내 점수: {Math.round(session.groups[groupNum].score * 10)/10}점</span>
+          )}
+        </div>
+      );
+
+      return (
+        <div className="min-h-screen bg-pink-50 flex flex-col font-sans">
+          <Header />
+          <div className="flex-1 p-4 max-w-2xl mx-auto w-full flex flex-col pt-6 pb-10">
+            {(session.status === 'setup' || session.status === 'lobby') && <StudentWaiting groupNum={groupNum} />}
+            {session.status === 'playing' && !session.groups[groupNum].submitted && <StudentQuestion question={session.questions[session.currentQuestionIndex]} onSubmit={onSubmit} />}
+            {session.status === 'playing' && session.groups[groupNum].submitted && <StudentImmediateResult question={session.questions[session.currentQuestionIndex]} groupData={session.groups[groupNum]} />}
+            {session.status === 'grading' && <StudentResult question={session.questions[session.currentQuestionIndex]} groupData={session.groups[groupNum]} />}
+            {session.status === 'chart' && (
+               <div className="flex-1 flex flex-col items-center justify-center bg-white rounded-[2rem] shadow-sm border border-pink-100 p-8 text-center h-full">
+                 <i className="ph-fill ph-chart-bar text-purple-300 mb-6" style={{fontSize: 80}}></i>
+                 <h2 className="text-2xl font-extrabold text-gray-800 mb-2">점수 확인 중 👀</h2>
+                 <p className="text-gray-500 font-medium">선생님 화면의 그래프를 확인하세요!</p>
+               </div>
+            )}
+            {session.status === 'leaderboard' && (
+               <div className="flex-1 flex flex-col items-center justify-center bg-gradient-to-b from-yellow-50 to-orange-50 rounded-[2rem] shadow-sm border border-yellow-200 p-8 text-center h-full relative overflow-hidden">
+                 <i className="ph-fill ph-trophy text-yellow-400 mb-6 drop-shadow-md" style={{fontSize: 90}}></i>
+                 <h2 className="text-3xl font-extrabold text-gray-800 mb-2">최종 결과 발표! 🎊</h2>
+                 <p className="text-lg text-gray-600 mb-8 font-medium">우리 모둠은 몇 위일까요?</p>
+                 <div className="text-2xl font-extrabold text-pink-600 bg-white px-10 py-5 rounded-2xl shadow-md border-2 border-pink-100">
+                   최종 점수: {Math.round(session.groups[groupNum].score * 10)/10}점
+                 </div>
+               </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    function StudentWaiting({ groupNum }) {
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center bg-white rounded-[2rem] shadow-sm border border-pink-100 p-8 mt-4">
+          <h2 className="text-2xl font-extrabold text-gray-800 mb-4">{groupNum}모둠 접속 완료! 🎀</h2>
+          <p className="text-gray-500 mb-10 text-lg font-medium">선생님이 퀴즈를 시작할 거예요...</p>
+          <div className="text-6xl animate-bounce">⏳</div>
+        </div>
+      );
+    }
+
+    function StudentImmediateResult({ question, groupData }) {
+      const myAnswer = groupData.answer || {};
+      if (question.type === 'card-flip') {
+        return (
+          <div className="bg-white rounded-[2rem] shadow-sm border border-pink-100 overflow-hidden h-full flex flex-col items-center justify-center">
+             <i className="ph-fill ph-sparkle text-yellow-400 mb-4 block" style={{fontSize: 80}}></i>
+             <h2 className="text-3xl font-extrabold text-pink-500 mb-2">통과 완료! 💖</h2>
+             <p className="text-gray-500 font-medium">다른 친구들을 기다려주세요!</p>
+          </div>
+        );
+      }
+      const renderImmediateText = () => {
+        return question.text.split(/(\{blank\d+\})/g).map((part, i) => {
+          if (part.startsWith('{blank')) {
+            const blankId = part.replace(/[{}]/g, '');
+            let correctAns = '';
+            if (question.type === 'fill-in') correctAns = question.answers[blankId];
+            else if (question.type === 'select') correctAns = question.options?.find(o => o.id === blankId)?.answer;
+            const userAns = myAnswer[blankId];
+            const isCorrect = userAns === correctAns;
+            return (
+              <span key={i} className="inline-block relative mx-1 align-middle whitespace-nowrap mb-5 mt-2">
+                <span className={`inline-block px-4 py-2 border-2 rounded-xl font-extrabold text-lg bg-pink-50 border-pink-300 text-pink-600`}>{userAns || '(빈칸)'}</span>
+                <span className={`absolute -top-3 -right-3 w-7 h-7 flex items-center justify-center bg-white rounded-full border-2 font-black text-lg shadow-sm z-10 ${isCorrect ? 'border-emerald-500 text-emerald-500' : 'border-red-500 text-red-500'}`}>
+                  {isCorrect ? 'O' : 'X'}
+                </span>
+              </span>
+            );
+          }
+          return <span key={i} className="leading-loose text-gray-700 text-lg font-bold">{part}</span>;
+        });
+      };
+      return (
+        <div className="bg-white rounded-[2rem] shadow-sm border border-pink-100 overflow-hidden flex flex-col h-full">
+           <div className="p-6 bg-emerald-50 border-b border-emerald-100 flex items-center justify-between">
+             <h2 className="text-xl font-extrabold text-emerald-600 flex items-center gap-2"><i className="ph-fill ph-check-circle text-xl"></i> 답안 전송 완료!</h2>
+             <span className="text-sm font-bold text-emerald-500 px-3 py-1 bg-white rounded-full border border-emerald-200">내 정답 확인</span>
+           </div>
+           <div className="p-8 pb-10 leading-loose flex-1 bg-white">{renderImmediateText()}</div>
+           <div className="p-5 bg-gray-50 border-t border-gray-100 text-center font-medium text-gray-500 flex items-center justify-center gap-2">
+             <i className="ph-fill ph-clock text-lg"></i> 선생님이 채점할 때까지 기다려주세요...
+           </div>
+        </div>
+      );
+    }
+
+    function StudentQuestion({ question, onSubmit }) {
+      if (question.type === 'fill-in') return <FillInQuestion question={question} onSubmit={onSubmit} />;
+      if (question.type === 'select') return <SelectQuestion question={question} onSubmit={onSubmit} />;
+      if (question.type === 'card-flip') return <CardFlipQuestion question={question} onSubmit={onSubmit} />;
+      return <div>알 수 없는 문제 유형입니다.</div>;
+    }
+
+    function FillInQuestion({ question, onSubmit }) {
+      const [answers, setAnswers] = useState({});
+      const [dragState, setDragState] = useState({ isDragging: false, word: null, x: 0, y: 0 });
+      const [hoveredBlank, setHoveredBlank] = useState(null);
+      const usedWords = Object.values(answers);
+      
+      const handleBlankClick = (blankId) => { if (answers[blankId]) { const newAns = { ...answers }; delete newAns[blankId]; setAnswers(newAns); } };
+      const handlePointerDown = (e, word) => { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); setDragState({ isDragging: true, word, x: e.clientX, y: e.clientY }); };
+
+      useEffect(() => {
+        const handlePointerMove = (e) => {
+          if (!dragState.isDragging) return;
+          setDragState(prev => ({ ...prev, x: e.clientX, y: e.clientY }));
+          const elem = document.elementFromPoint(e.clientX, e.clientY);
+          const blank = elem?.closest('[data-droppable="true"]');
+          setHoveredBlank(blank ? blank.getAttribute('data-blank-id') : null);
+        };
+        const handlePointerUp = (e) => {
+          if (!dragState.isDragging) return;
+          const dropTarget = document.elementFromPoint(e.clientX, e.clientY);
+          const blankEl = dropTarget?.closest('[data-droppable="true"]');
+          if (blankEl) setAnswers(prev => ({ ...prev, [blankEl.getAttribute('data-blank-id')]: dragState.word }));
+          setDragState({ isDragging: false, word: null, x: 0, y: 0 }); setHoveredBlank(null);
+        };
+        if (dragState.isDragging) { window.addEventListener('pointermove', handlePointerMove); window.addEventListener('pointerup', handlePointerUp); }
+        return () => { window.removeEventListener('pointermove', handlePointerMove); window.removeEventListener('pointerup', handlePointerUp); };
+      }, [dragState.isDragging, dragState.word]);
+
+      const expectedBlanksCount = (question.text.match(/\{blank\d+\}/g) || []).length;
+      const isComplete = expectedBlanksCount > 0 && Object.keys(answers).length === expectedBlanksCount;
+
+      return (
+        <div className={`bg-white rounded-[2rem] shadow-sm border border-pink-100 flex flex-col h-full overflow-hidden ${dragState.isDragging ? 'select-none' : ''}`}>
+          <div className="p-6 bg-pink-50 border-b border-pink-100 flex justify-between items-center">
+            <h2 className="text-xl font-extrabold text-pink-700">{question.title}</h2>
+            <span className="text-sm font-bold bg-white text-emerald-500 px-3 py-1 rounded-full border border-emerald-200">{question.points || 10}점</span>
+          </div>
+          <div className="p-6 flex-1 flex flex-col relative">
+            <div className="text-lg font-bold bg-white p-6 rounded-2xl border-2 border-dashed border-pink-200 mb-8 min-h-[160px] leading-loose text-gray-700">
+              {question.text.split(/(\{blank\d+\})/g).map((part, i) => {
+                if (part.startsWith('{blank')) {
+                  const blankId = part.replace(/[{}]/g, ''); const isFilled = !!answers[blankId]; const isHovered = hoveredBlank === blankId;
+                  return (
+                    <span key={i} data-droppable="true" data-blank-id={blankId} onClick={() => handleBlankClick(blankId)} className={`inline-block min-w-[90px] h-10 border-2 mx-1 px-3 py-1 rounded-xl cursor-pointer transition-all text-center align-middle shadow-sm ${isFilled ? 'border-pink-400 bg-pink-50 text-pink-600 font-extrabold border-solid' : isHovered ? 'border-blue-400 bg-blue-100 text-blue-500 scale-110 border-dashed' : 'border-gray-200 bg-gray-50 text-gray-300 border-dashed'}`}>
+                      {isFilled ? answers[blankId] : '빈칸'}
+                    </span>
+                  );
+                }
+                return <span key={i}>{part}</span>;
+              })}
+            </div>
+            <div className="mt-auto">
+              <p className="text-sm font-bold text-pink-400 mb-4 flex items-center gap-1.5"><i className="ph-fill ph-cursor text-lg"></i> 아래 단어 카드를 꾹 눌러서 빈칸으로 끌어다 놓아보세요!</p>
+              <div className="flex flex-wrap gap-3">
+                {question.wordBank?.map((word, idx) => {
+                  if (usedWords.includes(word)) return null; 
+                  return <button key={idx} onPointerDown={(e) => handlePointerDown(e, word)} className="px-5 py-3 rounded-full font-extrabold text-base transition-all shadow-sm border-2 bg-white border-pink-200 text-gray-600 hover:border-pink-300 hover:bg-pink-50 touch-none cursor-grab active:cursor-grabbing">{word}</button>
+                })}
+              </div>
+            </div>
+            {dragState.isDragging && <div style={{ position: 'fixed', left: dragState.x, top: dragState.y, transform: 'translate(-50%, -50%)', pointerEvents: 'none', zIndex: 99999 }} className="px-5 py-3 rounded-full font-extrabold text-lg shadow-xl border-2 bg-blue-400 border-blue-400 text-white scale-110 opacity-90 drop-shadow-2xl">{dragState.word}</div>}
+          </div>
+          <div className="p-5 bg-gray-50 border-t border-gray-100 flex justify-end">
+            <button onClick={() => onSubmit(answers)} disabled={!isComplete} className={`px-8 py-3.5 rounded-full font-extrabold text-lg transition-all flex items-center gap-2 ${isComplete ? 'bg-pink-500 text-white hover:bg-pink-600 shadow-md transform hover:scale-105' : 'bg-gray-200 text-gray-400 cursor-not-allowed'}`}>
+              제출하기 <i className="ph-bold ph-arrow-right text-xl"></i>
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    function SelectQuestion({ question, onSubmit }) {
+       const [answers, setAnswers] = useState({});
+       const handleSelect = (blankId, choice) => setAnswers({ ...answers, [blankId]: choice });
+       const isComplete = question.options && Object.keys(answers).length === question.options.length;
+       return (
+         <div className="bg-white rounded-[2rem] shadow-sm border border-pink-100 flex flex-col h-full overflow-hidden">
+           <div className="p-6 bg-pink-50 border-b border-pink-100 flex justify-between items-center">
+            <h2 className="text-xl font-extrabold text-pink-700">{question.title}</h2>
+            <span className="text-sm font-bold bg-white text-emerald-500 px-3 py-1 rounded-full border border-emerald-200">{question.points || 10}점</span>
+           </div>
+           <div className="p-6 flex-1 flex flex-col gap-6">
+             {question.options?.map((opt, i) => (
+               <div key={opt.id} className="bg-white p-5 rounded-2xl border-2 border-pink-100 shadow-sm">
+                 <p className="font-bold text-gray-700 mb-4">Q{i+1}. 알맞은 말은 무엇일까요?</p>
+                 <div className="flex gap-3">
+                   {opt.choices.map(choice => ( <button key={choice} onClick={() => handleSelect(opt.id, choice)} className={`flex-1 py-4 rounded-xl font-extrabold border-2 transition-all shadow-sm ${answers[opt.id] === choice ? 'border-pink-400 bg-pink-50 text-pink-600' : 'border-gray-100 bg-white text-gray-500 hover:border-pink-200 hover:bg-pink-50/50'}`}>{choice}</button> ))}
+                 </div>
+               </div>
+             ))}
+           </div>
+           <div className="p-5 bg-gray-50 border-t border-gray-100 flex justify-end">
+            <button onClick={() => onSubmit(answers)} disabled={!isComplete} className={`px-8 py-3.5 rounded-full font-extrabold text-lg transition-all shadow-md ${isComplete ? 'bg-pink-500 text-white hover:bg-pink-600' : 'bg-gray-200 text-gray-400 cursor-not-allowed'}`}>제출하기</button>
+          </div>
+         </div>
+       );
+    }
+
+    function CardFlipQuestion({ question, onSubmit }) {
+      const [cards, setCards] = useState([]);
+      const [flippedIndices, setFlippedIndices] = useState([]);
+      const [matchedIds, setMatchedIds] = useState([]);
+      const [isDone, setIsDone] = useState(false);
+
+      useEffect(() => {
+        if (!question.pairs || question.pairs.length === 0) return;
+        const usePairs = question.pairs.slice(0, 8); 
+        let initialCards = [];
+        usePairs.forEach((pair, idx) => { initialCards.push({ id: `a_${idx}`, pairId: idx, text: pair.a }); initialCards.push({ id: `b_${idx}`, pairId: idx, text: pair.b }); });
+        for (let i = initialCards.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [initialCards[i], initialCards[j]] = [initialCards[j], initialCards[i]]; }
+        setCards(initialCards);
+      }, [question]);
+
+      const handleCardClick = (index) => {
+        if (flippedIndices.length === 2 || matchedIds.includes(cards[index].pairId) || flippedIndices.includes(index)) return;
+        const newFlipped = [...flippedIndices, index];
+        setFlippedIndices(newFlipped);
+        if (newFlipped.length === 2) {
+          if (cards[newFlipped[0]].pairId === cards[newFlipped[1]].pairId) {
+            setMatchedIds([...matchedIds, cards[newFlipped[0]].pairId]); setFlippedIndices([]);
+            if ([...matchedIds, cards[newFlipped[0]].pairId].length === (cards.length / 2)) setTimeout(() => setIsDone(true), 500);
+          } else { setTimeout(() => setFlippedIndices([]), 800); }
+        }
+      };
+
+      return (
+         <div className="bg-white rounded-[2rem] shadow-sm border border-pink-100 flex flex-col h-full overflow-hidden">
+           <div className="p-6 bg-pink-50 border-b border-pink-100 flex justify-between items-center">
+             <h2 className="text-xl font-extrabold text-pink-700">{question.title}</h2>
+             <div className="flex gap-2 items-center">
+               <span className="text-sm font-bold bg-white text-emerald-500 px-3 py-1 rounded-full border border-emerald-200">{question.points || 10}점</span>
+               <span className="text-sm font-bold bg-white text-pink-400 px-3 py-1 rounded-full border border-pink-200">{matchedIds.length} / {cards.length/2} 완성</span>
+             </div>
+           </div>
+           <div className="p-6 flex-1 flex flex-col items-center justify-center bg-pink-50/30 relative">
+             {isDone ? (
+               <div className="text-center animate-bounce">
+                  <i className="ph-fill ph-sparkle text-yellow-400 mb-4 block" style={{fontSize: 64}}></i>
+                  <h3 className="text-2xl font-extrabold text-pink-500 mb-6">모두 맞췄어요! 대단해! 🎉</h3>
+                  <button onClick={() => onSubmit({completed: true})} className="px-8 py-3 bg-pink-500 text-white rounded-full font-bold shadow-md hover:bg-pink-600 transition-transform hover:scale-105">제출하고 점수받기 💖</button>
+               </div>
+             ) : (
+               <div className="grid grid-cols-4 gap-2 sm:gap-3 w-full max-w-sm mx-auto">
+                 {cards.map((card, idx) => {
+                   const isFlipped = flippedIndices.includes(idx) || matchedIds.includes(card.pairId);
+                   return (
+                     <div key={idx} onClick={() => handleCardClick(idx)} className="aspect-[3/4] perspective-1000 cursor-pointer">
+                       <div className={`relative w-full h-full transition-transform duration-500 transform-style-3d ${isFlipped ? 'rotate-y-180' : ''}`}>
+                         <div className={`absolute w-full h-full backface-hidden bg-pink-200 rounded-xl flex items-center justify-center border-2 border-pink-300 shadow-sm ${isFlipped ? 'hidden' : 'block'}`}><span className="text-2xl text-pink-400 opacity-50 font-black">?</span></div>
+                         <div className={`absolute w-full h-full backface-hidden bg-white rounded-xl flex items-center justify-center border-2 shadow-sm text-center p-1 break-words ${matchedIds.includes(card.pairId) ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-pink-300 text-gray-700'} ${!isFlipped ? 'hidden' : 'flex'}`}><span className="font-extrabold text-sm sm:text-base leading-tight break-all">{card.text}</span></div>
+                       </div>
+                     </div>
+                   )
+                 })}
+               </div>
+             )}
+           </div>
+         </div>
+      );
+    }
+
+    function StudentResult({ question, groupData }) {
+      const myAnswer = groupData.answer || {};
+      const isTop3 = groupData.rank && groupData.rank <= 3;
+
+      if (question.type === 'card-flip') {
+        return (
+          <div className="bg-white rounded-[2rem] shadow-sm border border-pink-100 overflow-hidden h-full flex flex-col items-center justify-center relative">
+             {isTop3 && ( <div className="absolute top-6 flex items-center gap-2 bg-yellow-100 px-4 py-2 rounded-full border border-yellow-300"><i className="ph-fill ph-medal text-yellow-500 text-xl"></i><span className="font-bold text-yellow-700">{groupData.rank}등으로 선착순 보너스 획득! (+{groupData.earned}점)</span></div> )}
+             <i className="ph-fill ph-sparkle text-yellow-400 mb-4 mt-8 block" style={{fontSize: 80}}></i>
+             <h2 className="text-3xl font-extrabold text-pink-500 mb-2">통과 완료! 💖</h2>
+             <p className="text-gray-500 font-medium">정말 잘했어요!</p>
+          </div>
+        )
+      }
+
+      const renderResultText = () => {
+        return question.text.split(/(\{blank\d+\})/g).map((part, i) => {
+          if (part.startsWith('{blank')) {
+            const blankId = part.replace(/[{}]/g, '');
+            let correctAns = '';
+            if (question.type === 'fill-in') correctAns = question.answers[blankId];
+            else if (question.type === 'select') correctAns = question.options.find(o => o.id === blankId)?.answer;
+            const userAns = myAnswer[blankId]; const isCorrect = userAns === correctAns;
+            return (
+              <span key={i} className="inline-block relative mx-1 align-middle whitespace-nowrap mb-6 mt-2">
+                <span className={`inline-block px-4 py-1.5 border-2 rounded-xl font-extrabold text-lg ${isCorrect ? 'border-emerald-300 bg-emerald-50 text-emerald-600' : 'border-red-300 bg-red-50 text-red-500'}`}>{userAns || '(빈칸)'}</span>
+                <div className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 pointer-events-none drop-shadow-md z-10">
+                  {isCorrect ? <div className="text-emerald-500 font-extrabold text-5xl opacity-80" style={{WebkitTextStroke: '2px #10b981'}}>O</div> : <i className="ph-bold ph-x text-red-500 opacity-80" style={{fontSize: 48}}></i>}
+                </div>
+                {!isCorrect && <span className="absolute -bottom-6 left-1/2 transform -translate-x-1/2 text-sm text-red-500 font-extrabold bg-white px-2 py-0.5 rounded shadow-sm whitespace-nowrap">정답: {correctAns}</span>}
+              </span>
+            );
+          }
+          return <span key={i} className="leading-loose text-gray-700 text-lg font-bold">{part}</span>;
+        });
+      };
+
+      return (
+        <div className="bg-white rounded-[2rem] shadow-sm border border-pink-100 overflow-hidden">
+           <div className="p-6 bg-pink-50 border-b border-pink-100 flex justify-between items-center"><h2 className="text-xl font-extrabold text-pink-700">최종 채점 결과 💯</h2></div>
+           {isTop3 && ( <div className="bg-yellow-50 border-b border-yellow-200 p-4 flex justify-center items-center gap-2"><i className="ph-fill ph-medal text-yellow-500 text-xl"></i><span className="font-bold text-yellow-700">{groupData.rank}등으로 선착순 보너스 획득! (총 +{groupData.earned}점)</span></div> )}
+           <div className="p-8 pb-14 leading-loose bg-white rounded-b-[2rem]">{renderResultText()}</div>
+        </div>
+      );
+    }
+
+    // 렌더링
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
